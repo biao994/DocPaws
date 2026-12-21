@@ -26,8 +26,6 @@ from docpaws.errors import AppError
 from docpaws.config import get_default_config
 from docpaws.infra.vectorstore.faiss_manager import VectorStoreManager
 from docpaws.usecases.chat_llm import ChatMode, create_chat_llm, resolve_chat_model
-from docpaws.usecases.chat_thinking import stream_thinking_prelude
-from docpaws.usecases.chat_scope import count_documents_in_scope, scope_prompt_label
 from docpaws.domain.models.chat import Message
 from docpaws.domain.models.index import Answer
 from docpaws.infra.repos.index_repo import get_active_index_artifact
@@ -56,6 +54,7 @@ logger = logging.getLogger(__name__)
 
 # 检索未过阈值 / 无命中时的统一拒答（工具与 Agent 预检共用）
 INSUFFICIENT_RETRIEVAL_MSG = "未检索到足够相关内容，无法基于文档回答。"
+NO_THINKING_CONTENT = "无思考内容"
 
 
 def _persist_assistant_reply(
@@ -103,6 +102,16 @@ def _finished_answer_chunk(
         "answer_id": answer.id,
         "citations": [],
     }
+
+
+def _thinking_sse_chunk(*, content: str, request_id: str) -> dict:
+    return {
+        "type": "thinking_chunk",
+        "content": content,
+        "request_id": request_id,
+        "finished": False,
+    }
+
 
 _WS_RE = re.compile(r"\s+")
 _META_PREFLIGHT_SKIP_RE = re.compile(
@@ -725,8 +734,9 @@ async def _stream_agent_and_persist(
 
     llm = create_chat_llm(model_name=model_name, chat_mode=chat_mode)
 
-    # 流式吐字：deep 暴露 tool_running；答案片段累积后一次性落库
+    # 流式吐字：deep 暴露同链思考与 tool_running；答案片段累积后一次性落库
     full: list[str] = []
+    saw_thinking = False
     try:
         async for event in run_agent_stream(
             llm=llm,
@@ -738,6 +748,11 @@ async def _stream_agent_and_persist(
             kind = event.get("kind")
             content = event.get("content") or ""
             if not content:
+                continue
+            if kind == "thinking_delta":
+                if chat_mode == "deep":
+                    saw_thinking = True
+                    yield _thinking_sse_chunk(content=content, request_id=request_id)
                 continue
             if kind == "tool_running":
                 if chat_mode == "deep":
@@ -756,6 +771,8 @@ async def _stream_agent_and_persist(
                     "request_id": request_id,
                     "finished": False,
                 }
+        if chat_mode == "deep" and not saw_thinking:
+            yield _thinking_sse_chunk(content=NO_THINKING_CONTENT, request_id=request_id)
     except Exception as e:
         logger.exception(f"agent stream failed: {e}")
         with db_session.session_scope() as session:
@@ -833,7 +850,7 @@ async def _stream_answer_events(
     """
     SSE 流式问答编排（由 _stream_answer_impl / ChatService 转发）。
 
-    主链路：短 Session 准备 → 释放连接 →（可选）思考前奏 → Agent 出答 → 短 Session 落库。
+    主链路：短 Session 准备 → 释放连接 → 检索预检 → Agent 出答（深度模式同链思考）→ 短 Session 落库。
     """
     search_k = int(get_default_config().get("search_k", 5) or 5)
 
@@ -882,33 +899,6 @@ async def _stream_answer_events(
         vectorstore, metadata_filter, scope_token, artifact_id = ready
 
         history_text = get_recent_history_text(session, cid, limit=10)
-        scope_label = scope_prompt_label(
-            session, kb_id=kb_id, scope_type=scope_type, scope_id=scope_id
-        )
-        scope_doc_count = (
-            count_documents_in_scope(
-                session, kb_id=kb_id, scope_type=scope_type, scope_id=scope_id
-            )
-            if chat_mode == "deep"
-            else 0
-        )
-
-    # --- 无 Session：思考前奏（须在预检拒答之前，保持 deep 事件顺序）---
-    if chat_mode == "deep":
-        async for think_delta in stream_thinking_prelude(
-            model_name=model_name,
-            question=question,
-            history_text=history_text,
-            scope_label=scope_label,
-            doc_count=scope_doc_count,
-        ):
-            if think_delta:
-                yield {
-                    "type": "thinking_chunk",
-                    "content": think_delta,
-                    "request_id": request_id,
-                    "finished": False,
-                }
 
     # --- 短 Session：检索预检（内容题无命中则拒答）---
     preflight_docs: list = []
@@ -934,6 +924,10 @@ async def _stream_answer_events(
             scope_token=retrieval_cache_scope_token(scope_token, pre_named_doc),
         )
         if not preflight_docs:
+            if chat_mode == "deep":
+                yield _thinking_sse_chunk(
+                    content=NO_THINKING_CONTENT, request_id=request_id
+                )
             with db_session.session_scope() as session:
                 yield _finished_answer_chunk(
                     session,

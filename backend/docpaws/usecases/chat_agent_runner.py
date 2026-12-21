@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 
 class AgentStreamEvent(TypedDict):
-    kind: Literal["tool_running", "answer_delta"]
+    kind: Literal["thinking_delta", "tool_running", "answer_delta"]
     content: str
 
 
@@ -32,6 +32,14 @@ _TOOL_LABELS: dict[str, str] = {
     "query_knowledge_base": "正在检索知识库…",
     "search_documents": "正在搜索文档片段…",
 }
+
+
+def _message_reasoning(msg) -> str:
+    kwargs = getattr(msg, "additional_kwargs", None) or {}
+    rc = kwargs.get("reasoning_content")
+    if isinstance(rc, str):
+        return rc
+    return ""
 
 
 def _message_content(msg) -> str:
@@ -148,10 +156,12 @@ async def _stream_agent_plan_e(
     inputs: dict,
     *,
     emit_tool_running: bool,
+    emit_thinking: bool,
 ) -> AsyncGenerator[AgentStreamEvent, None]:
     """
     updates：工具调用前推 tool_running。
-    messages：只流式输出 agent 最终作答 token；过滤工具内嵌套 LLM（否则并行检索会拉链乱码）。
+    messages：深度模式流式输出思考；最终作答 token 仍只在无工具回合推送。
+    过滤工具内嵌套 LLM（否则并行检索会拉链乱码）。
     """
     answer_streaming_enabled = False
     announced_tools: set[str] = set()
@@ -179,13 +189,21 @@ async def _stream_agent_plan_e(
             # 过早 enable 会把并行 query 的两路 token 交错推进用户答案。
             continue
 
-        if mode != "messages" or not answer_streaming_enabled:
+        if mode != "messages":
             continue
 
         if not isinstance(data, tuple) or len(data) != 2:
             continue
         msg, meta = data
-        if not _should_stream_answer_message(msg, meta if isinstance(meta, dict) else None):
+        meta_dict = meta if isinstance(meta, dict) else None
+        if emit_thinking and _is_ai_message(msg) and not _is_nested_tool_llm(meta_dict):
+            reasoning = _message_reasoning(msg)
+            if reasoning:
+                yield {"kind": "thinking_delta", "content": reasoning}
+
+        if not answer_streaming_enabled:
+            continue
+        if not _should_stream_answer_message(msg, meta_dict):
             continue
 
         # messages 模式下每个 chunk 是增量 token，不是累积全文
@@ -203,7 +221,7 @@ async def run_agent_stream(
     chat_mode: str = "fast",
 ) -> AsyncGenerator[AgentStreamEvent, None]:
     """
-    运行 Agent：deep 模式可推 tool_running；answer_delta 流最终答案。
+    运行 Agent：deep 模式可推 thinking_delta / tool_running；answer_delta 流最终答案。
     失败时 fallback ainvoke，整段答案作为单个 answer_delta。
     """
     tools = build_chat_agent_tools(ctx)
@@ -219,14 +237,18 @@ async def run_agent_stream(
     inputs = {"messages": [HumanMessage(content=user_text)]}
 
     streamed_answer = False
+    streamed_thinking = False
     try:
         async for event in _stream_agent_plan_e(
             agent,
             inputs,
             emit_tool_running=(chat_mode == "deep"),
+            emit_thinking=(chat_mode == "deep"),
         ):
             if event.get("kind") == "answer_delta":
                 streamed_answer = True
+            if event.get("kind") == "thinking_delta":
+                streamed_thinking = True
             yield event
     except Exception as e:
         logger.warning("agent astream(plan_e) failed, fallback to ainvoke: %s", e)
@@ -234,7 +256,15 @@ async def run_agent_stream(
     if not streamed_answer:
         try:
             result = await agent.ainvoke(inputs)
-            text = _extract_ai_from_state(result if isinstance(result, dict) else {})
+            state = result if isinstance(result, dict) else {}
+            if chat_mode == "deep" and not streamed_thinking:
+                for msg in state.get("messages") or []:
+                    if not _is_ai_message(msg):
+                        continue
+                    reasoning = _message_reasoning(msg)
+                    if reasoning:
+                        yield {"kind": "thinking_delta", "content": reasoning}
+            text = _extract_ai_from_state(state)
             if text:
                 yield {"kind": "answer_delta", "content": text}
         except Exception as e:

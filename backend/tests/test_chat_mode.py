@@ -1,10 +1,10 @@
 import json
 
 
-def test_chat_stream_deep_emits_thinking_chunk(auth_client, db_session, monkeypatch, tmp_path):
+def _seed_kb(auth_client, db_session, tmp_path, name: str) -> str:
     r = auth_client.post(
         "/api/v1/knowledge-bases",
-        json={"name": "kb-deep", "description": ""},
+        json={"name": name, "description": ""},
     )
     assert r.status_code == 200
     kb_id = r.json()["data"]["id"]
@@ -28,10 +28,10 @@ def test_chat_stream_deep_emits_thinking_chunk(auth_client, db_session, monkeypa
     )
     db_session.add(artifact)
     db_session.commit()
+    return kb_id
 
-    import docpaws.usecases.chat_service as chat_service
-    import docpaws.usecases.chat_agent_runner as agent_runner
 
+def _patch_retriever(monkeypatch, chat_service):
     def _fake_build_retriever(index_path: str):
         class _VS:
             def similarity_search(self, question, k=5, filter=None, fetch_k=20, **kwargs):
@@ -42,24 +42,21 @@ def test_chat_stream_deep_emits_thinking_chunk(auth_client, db_session, monkeypa
 
         return None, _VS()
 
-    async def _fake_thinking(**kwargs):
-        yield "1. 理解用户希望用大白话总结知识库主题。\n"
-        yield "2. 计划使用 query_knowledge_base 检索多个文档片段后归纳。\n"
-        yield "3. 注意范围是整个知识库，需覆盖主要文档类型。\n"
-
-    async def _fake_run_agent_stream(**kwargs):
-        yield {"kind": "answer_delta", "content": "最终回答"}
-
     monkeypatch.setattr(chat_service, "build_retriever", _fake_build_retriever)
-    monkeypatch.setattr(chat_service, "stream_thinking_prelude", _fake_thinking)
-    monkeypatch.setattr(agent_runner, "run_agent_stream", _fake_run_agent_stream)
 
+
+def _collect_sse(auth_client, kb_id: str, chat_mode: str):
     events: list[str] = []
     thinking_parts: list[str] = []
     with auth_client.stream(
         "POST",
         "/api/v1/chat/stream",
-        json={"kb_id": kb_id, "question": "hi", "conversation_id": None, "chat_mode": "deep"},
+        json={
+            "kb_id": kb_id,
+            "question": "有几个文件",
+            "conversation_id": None,
+            "chat_mode": chat_mode,
+        },
     ) as resp:
         assert resp.status_code == 200
         for line in resp.iter_lines():
@@ -71,9 +68,88 @@ def test_chat_stream_deep_emits_thinking_chunk(auth_client, db_session, monkeypa
                 events.append(ev)
             if ev == "thinking_chunk":
                 thinking_parts.append(payload.get("content", ""))
+    return events, "".join(thinking_parts)
 
+
+def test_chat_stream_deep_emits_agent_reasoning(auth_client, db_session, monkeypatch, tmp_path):
+    kb_id = _seed_kb(auth_client, db_session, tmp_path, "kb-deep")
+
+    import docpaws.usecases.chat_service as chat_service
+    import docpaws.usecases.chat_agent_runner as agent_runner
+
+    async def _fake_run_agent_stream(**kwargs):
+        yield {"kind": "thinking_delta", "content": "先判断这是内容题，再检索。"}
+        yield {"kind": "tool_running", "content": "正在检索知识库…"}
+        yield {"kind": "thinking_delta", "content": "片段已返回，可以作答。"}
+        yield {"kind": "answer_delta", "content": "最终回答"}
+
+    _patch_retriever(monkeypatch, chat_service)
+    monkeypatch.setattr(agent_runner, "run_agent_stream", _fake_run_agent_stream)
+
+    events, thinking = _collect_sse(auth_client, kb_id, "deep")
     assert "thinking_chunk" in events
-    joined = "".join(thinking_parts)
-    assert "理解用户" in joined
-    assert "query_knowledge_base" in joined
+    assert "先判断这是内容题，再检索。" in thinking
+    assert "片段已返回，可以作答。" in thinking
+    assert "将使用 query_knowledge_base" not in thinking
     assert "answer_chunk" in events
+
+
+def test_chat_stream_deep_without_reasoning_says_no_thinking(
+    auth_client, db_session, monkeypatch, tmp_path
+):
+    kb_id = _seed_kb(auth_client, db_session, tmp_path, "kb-deep-empty")
+
+    import docpaws.usecases.chat_service as chat_service
+    import docpaws.usecases.chat_agent_runner as agent_runner
+
+    async def _fake_run_agent_stream(**kwargs):
+        yield {"kind": "answer_delta", "content": "最终回答"}
+
+    _patch_retriever(monkeypatch, chat_service)
+    monkeypatch.setattr(agent_runner, "run_agent_stream", _fake_run_agent_stream)
+
+    events, thinking = _collect_sse(auth_client, kb_id, "deep")
+    assert "thinking_chunk" in events
+    assert thinking == "无思考内容"
+    assert "将使用 query_knowledge_base" not in thinking
+    assert "answer_chunk" in events
+
+
+def test_chat_stream_deep_preflight_reject_says_no_thinking(
+    auth_client, db_session, monkeypatch, tmp_path
+):
+    kb_id = _seed_kb(auth_client, db_session, tmp_path, "kb-deep-reject")
+
+    import docpaws.usecases.chat_service as chat_service
+
+    _patch_retriever(monkeypatch, chat_service)
+
+    events: list[str] = []
+    thinking_parts: list[str] = []
+    answer_parts: list[str] = []
+    with auth_client.stream(
+        "POST",
+        "/api/v1/chat/stream",
+        json={
+            "kb_id": kb_id,
+            "question": "这篇文档讲了什么",
+            "conversation_id": None,
+            "chat_mode": "deep",
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        for line in resp.iter_lines():
+            if not line or not line.startswith("data:"):
+                continue
+            payload = json.loads(line[5:].strip())
+            ev = payload.get("event") or payload.get("type")
+            if ev:
+                events.append(ev)
+            if ev == "thinking_chunk":
+                thinking_parts.append(payload.get("content", ""))
+            if ev == "answer_chunk" and payload.get("content"):
+                answer_parts.append(payload.get("content", ""))
+
+    assert "".join(thinking_parts) == "无思考内容"
+    assert "未检索到足够相关内容" in "".join(answer_parts)
+    assert "thinking_chunk" in events
