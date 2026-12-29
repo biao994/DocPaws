@@ -80,32 +80,11 @@ def _tool_running_label(tool_name: str) -> str:
     return _TOOL_LABELS.get(tool_name, f"正在执行 {tool_name}…")
 
 
-def _checkpoint_ns(meta: dict | None) -> str:
-    if not isinstance(meta, dict):
-        return ""
-    return str(meta.get("langgraph_checkpoint_ns") or meta.get("checkpoint_ns") or "")
-
-
-def _is_nested_tool_llm(meta: dict | None) -> bool:
-    """
-    stream_mode=messages 会收到工具内部嵌套 LLM 的 token。
-    并行 query_knowledge_base 时两路 token 交错 → 答案拉链乱码。
-    """
-    ns = _checkpoint_ns(meta)
-    if not ns:
-        return False
-    # LangGraph 工具子图常见命名：...|tools:... 或 tools:tool_name:...
-    lowered = ns.replace("\\", "/").lower()
-    return "|tools:" in lowered or lowered.startswith("tools:") or "/tools:" in lowered
-
-
-def _should_stream_answer_message(msg, meta: dict | None) -> bool:
-    """是否把该 AI chunk 推给用户：只要最终 agent 回复，不要工具内嵌套 LLM。"""
+def _should_stream_answer_message(msg) -> bool:
+    """是否把该 AI chunk 推给用户：只要助手回复，带 tool_calls 的回合不当终答。"""
     if not _is_ai_message(msg):
         return False
     if getattr(msg, "tool_calls", None):
-        return False
-    if _is_nested_tool_llm(meta):
         return False
     return True
 
@@ -161,7 +140,6 @@ async def _stream_agent_plan_e(
     """
     updates：工具调用前推 tool_running。
     messages：深度模式流式输出思考；最终作答 token 仍只在无工具回合推送。
-    过滤工具内嵌套 LLM（否则并行检索会拉链乱码）。
     """
     answer_streaming_enabled = False
     announced_tools: set[str] = set()
@@ -185,8 +163,7 @@ async def _stream_agent_plan_e(
                         answer_streaming_enabled = True
                     else:
                         answer_streaming_enabled = False
-            # 注意：不要在 tools 完成时无条件 enable——嵌套 LLM 也在 tools 阶段跑完，
-            # 过早 enable 会把并行 query 的两路 token 交错推进用户答案。
+            # tools 阶段不打开答案门：这时还在跑工具，终答要等模型给出无工具回合。
             continue
 
         if mode != "messages":
@@ -194,16 +171,15 @@ async def _stream_agent_plan_e(
 
         if not isinstance(data, tuple) or len(data) != 2:
             continue
-        msg, meta = data
-        meta_dict = meta if isinstance(meta, dict) else None
-        if emit_thinking and _is_ai_message(msg) and not _is_nested_tool_llm(meta_dict):
+        msg, _meta = data
+        if emit_thinking and _is_ai_message(msg):
             reasoning = _message_reasoning(msg)
             if reasoning:
                 yield {"kind": "thinking_delta", "content": reasoning}
 
         if not answer_streaming_enabled:
             continue
-        if not _should_stream_answer_message(msg, meta_dict):
+        if not _should_stream_answer_message(msg):
             continue
 
         # messages 模式下每个 chunk 是增量 token，不是累积全文
