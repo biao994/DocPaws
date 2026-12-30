@@ -7,6 +7,7 @@
       />
       <ChatThinkingPlaceholder
         v-if="isAssistantAwaitingContent(msg, pendingAssistantId)"
+        :text="pendingPlaceholderText"
       />
       <div v-else class="modal-message-text">{{ msg.content }}</div>
       <div v-if="msg.role === 'assistant' && msg.citations?.length" class="modal-citations">
@@ -31,6 +32,7 @@ import { computed } from 'vue'
 import ChatThinkingPlaceholder from './ChatThinkingPlaceholder.vue'
 import IconFile from './icons/IconFile.vue'
 import ThinkingSection from './ThinkingSection.vue'
+import { useChatMode, type ChatMode } from '../composables/useChatMode'
 import { isAssistantAwaitingContent } from '../utils/chatPending'
 import type { ChatCitation } from '../api/chatTypes'
 
@@ -49,8 +51,16 @@ const props = withDefaults(
     messages: readonly ChatModalMessage[]
     pendingAssistantId?: string | null
     variant?: 'modal' | 'page'
+    chatMode?: ChatMode
   }>(),
   { variant: 'modal' },
+)
+
+const { chatMode: storedChatMode } = useChatMode()
+const pendingPlaceholderText = computed(() =>
+  (props.chatMode ?? storedChatMode.value) === 'deep'
+    ? '正在思考中...'
+    : '正在生成中...',
 )
 
 const variantClass = computed(() =>

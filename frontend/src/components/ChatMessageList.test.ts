@@ -44,4 +44,36 @@ describe('ChatMessageList', () => {
     expect(wrapper.text()).toContain('demo.pdf')
     expect(wrapper.text()).toContain('引用片段')
   })
+
+  it('shows generating placeholder in fast mode while assistant is pending', () => {
+    const wrapper = mount(ChatMessageList, {
+      props: {
+        chatMode: 'fast',
+        pendingAssistantId: 'a1',
+        messages: [
+          { id: 'u1', role: 'user', content: '你好' },
+          { id: 'a1', role: 'assistant', content: '' },
+        ],
+      },
+    })
+
+    expect(wrapper.text()).toContain('正在生成中...')
+    expect(wrapper.text()).not.toContain('正在思考中...')
+  })
+
+  it('shows thinking placeholder in deep mode while assistant is pending', () => {
+    const wrapper = mount(ChatMessageList, {
+      props: {
+        chatMode: 'deep',
+        pendingAssistantId: 'a1',
+        messages: [
+          { id: 'u1', role: 'user', content: '你好' },
+          { id: 'a1', role: 'assistant', content: '' },
+        ],
+      },
+    })
+
+    expect(wrapper.text()).toContain('正在思考中...')
+    expect(wrapper.text()).not.toContain('正在生成中...')
+  })
 })
